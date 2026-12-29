@@ -16,6 +16,10 @@ turnkey-mailserver-19.1.1 (1) turnkey; urgency=low
 
   * turnkey-mail-proxy: webmail behind a reverse proxy.
 
+  * turnkey-mail-status: state of services, queue and certificate.
+
+  * Confconsole: menu "Mail server" with all these commands.
+
   * fail2ban for mail, webmail, PostfixAdmin and Rspamd. The Dovecot filter of
     Debian does not recognize the messages of Dovecot 2.4: replaced.
 

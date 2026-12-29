@@ -5,6 +5,7 @@ Makes a test domain with two mailboxes, and removes them at the end. Mail for
 other servers goes to a small SMTP server inside this script.
 """
 
+import base64
 import email.utils
 import http.cookiejar
 import imaplib
@@ -17,6 +18,7 @@ import socketserver
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -69,7 +71,8 @@ class Sink(socketserver.StreamRequestHandler):
 
     def handle(self):
         say = lambda text: self.wfile.write(text.encode() + b"\r\n")
-        say("220 sink")
+        if self.connection is self.request:
+            say("220 sink")
         sender, recipients = "", []
         while line := self.rfile.readline():
             verb = line.strip().decode(errors="replace")
@@ -89,6 +92,40 @@ class Sink(socketserver.StreamRequestHandler):
                 say("221 bye")
                 return
             say("250 ok")
+
+
+class Provider(Sink):
+    """An external SMTP server, with encryption and login"""
+
+    context = None
+
+    def handle(self):
+        say = lambda text: self.wfile.write(text.encode() + b"\r\n")
+        say("220 provider")
+        while line := self.rfile.readline():
+            verb = line.strip().decode()
+            if verb.upper().startswith("EHLO"):
+                say("250-provider\r\n250 " + (
+                    "AUTH PLAIN" if isinstance(self.connection, ssl.SSLSocket)
+                    else "STARTTLS"))
+            elif verb.upper() == "STARTTLS":
+                say("220 go")
+                self.connection = self.context.wrap_socket(self.request,
+                                                           server_side=True)
+                self.rfile = self.connection.makefile("rb")
+                self.wfile = self.connection.makefile("wb", 0)
+            elif verb.upper().startswith("AUTH PLAIN "):
+                if base64.b64decode(verb[11:]) != \
+                        f"\0{ONE}\0{USER_PASSWORD}".encode():
+                    say("535 wrong")
+                    continue
+                say("235 ok")
+                return super().handle()
+            elif verb.upper() == "QUIT":
+                say("221 bye")
+                return
+            else:
+                say("530 login first")
 
 
 def sql(query, *values):
@@ -484,6 +521,133 @@ def test_blocking():
         fail(f"failed logins not seen by the jails {jails - seen()}")
 
 
+class Screens:
+    """Stands for the screens of Confconsole: answers given in advance"""
+
+    width = 65
+
+    def __init__(self):
+        self.answers, self.shown = [], []
+
+    def ask(self, kind, *content):
+        self.shown.append(str(content))
+        if not self.answers or self.answers[0][0] != kind:
+            fail(f"menu: unexpected {kind}: {content}, answers: {self.answers}")
+        return self.answers.pop(0)[1]
+
+    def menu(self, title, text, choices):
+        code, choice = self.ask("menu", title, text, choices)
+        if code == "ok" and choice not in dict(choices):
+            fail(f"menu: {choice} not in {title}")
+        return code, choice
+
+    def form(self, title, text, fields, **options):
+        return self.ask("form", title, text, fields)
+
+    def inputbox(self, title, text, init="", **options):
+        return self.ask("inputbox", title, text, init)
+
+    def passwordbox(self, title, text):
+        return self.ask("passwordbox", title, text)
+
+    def yesno(self, text, **options):
+        return self.ask("yesno", text)
+
+    def msgbox(self, title, text, **options):
+        self.shown.append(text)
+
+    def scrollbox(self, title, text):
+        self.shown.append(text)
+
+    def infobox(self, text):
+        pass
+
+
+def test_menu():
+    step("menu Mail server of Confconsole")
+    sys.path.insert(0, "/usr/lib/confconsole")
+    import plugin
+    root = "/usr/lib/confconsole/plugins.d"
+    screens = Screens()
+    names = {"console": screens, "eventManager": plugin.EventManager()}
+    manager = plugin.PluginManager(root, names)
+    manager.updateGlobals(names)
+    entries = manager.path_map[f"{root}/Mail_server"].selectable()
+    if len(entries) != 5:
+        fail(f"menu: {len(entries)} entries")
+
+    def use(name, expected, *answers):
+        screens.answers, screens.shown = list(answers), []
+        manager.path_map[f"{root}/Mail_server/{name}.py"].run()
+        if screens.answers:
+            fail(f"menu {name}: not asked: {screens.answers}")
+        if expected not in "\n".join(screens.shown):
+            fail(f"menu {name}: '{expected}' not in {screens.shown}")
+
+    back = ("menu", ("cancel", ""))
+    use("status", "[ok] postfix")
+    if "[no]" in screens.shown[-1]:
+        fail(f"menu status: {screens.shown[-1]}")
+    use("dns", "v=DKIM1", ("menu", ("ok", "Show")), back)
+
+    before = run("postconf", "-n")
+    if run("turnkey-mail-relay", "--status") == "off":
+        with tempfile.TemporaryDirectory() as work:
+            cert = f"{work}/cert.pem"
+            run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-subj", "/CN=localhost", "-days", "2", "-keyout",
+                f"{work}/key.pem", "-out", cert, "-addext",
+                "subjectAltName=DNS:localhost")
+            os.chmod(work, 0o755)
+            os.environ["SSL_CERT_FILE"] = cert
+            Provider.context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            Provider.context.load_cert_chain(cert, f"{work}/key.pem")
+            provider = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Provider)
+            provider.daemon_threads = True
+            threading.Thread(target=provider.serve_forever, daemon=True).start()
+            port = str(provider.server_address[1])
+            form = ("form", ("ok", ["localhost", port, ONE]))
+            choose = ("menu", ("ok", "Server"))
+            use("relay", "Not saved", choose, form,
+                ("passwordbox", ("ok", "wrong")), ("form", ("cancel", [])), back)
+            if run("postconf", "-n") != before:
+                fail("menu relay: a wrong password changes Postfix")
+            use("relay", f"sent through [localhost]:{port}", choose, form,
+                ("passwordbox", ("ok", USER_PASSWORD)), back)
+            # for the test only: its certificate, and a name that is not in DNS
+            set_before = run("postconf", "smtp_tls_CAfile")
+            run("postconf", "-e", f"smtp_tls_CAfile = {cert}",
+                "smtp_host_lookup = native")
+            run("systemctl", "restart", "postfix")
+            subject = submit(ONE, ONE, "someone@relayed.example")
+            went = wait(lambda: any(subject in m[2] for m in sink))
+            run("postconf", "-e", set_before)
+            run("postconf", "-X", "smtp_host_lookup")
+            use("relay", "sent directly", ("menu", ("ok", "Direct")), back)
+            provider.shutdown()
+        if not went:
+            fail("message not sent through the external server")
+        if run("postconf", "-n") != before or os.path.exists("/etc/postfix/sasl_passwd"):
+            fail("menu relay: Postfix not as before")
+        # with the email of the TurnKey Hub the command changes nothing
+        maps = "smtp_sasl_password_maps"
+        run("postconf", "-e", f"{maps} = hash:/etc/postfix/turnkey-mail-0.sasl")
+        use("relay", "Hub services", ("menu", ("ok", "Server")),
+            ("form", ("ok", ["localhost", "587", ONE])),
+            ("passwordbox", ("ok", "any")), ("form", ("cancel", [])), back)
+        run("postconf", "-X", maps)
+
+    if run("turnkey-mail-proxy", "--status") == "off":
+        use("proxy", "not an IP address", ("inputbox", ("ok", "proxy")),
+            ("inputbox", ("ok", "192.0.2.80 192.0.2.81")))
+        if run("turnkey-mail-proxy", "--status").split() != ["192.0.2.80", "192.0.2.81"]:
+            fail("menu proxy: not saved")
+        use("proxy", "192.0.2.80 192.0.2.81", ("inputbox", ("ok", "")))
+        if run("turnkey-mail-proxy", "--status") != "off":
+            fail("menu proxy: not removed")
+    use("antivirus", "The antivirus is", ("yesno", "cancel"))
+
+
 server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Sink)
 server.daemon_threads = True
 threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -494,7 +658,8 @@ socket.getaddrinfo = lambda host, *rest, **options: real(
 prepare()
 try:
     for name in sys.argv[1:] or ("imap", "submission", "incoming", "forward",
-                                 "filters", "web", "system", "blocking"):
+                                 "filters", "web", "system", "blocking",
+                                 "menu"):
         globals()[f"test_{name}"]()
 finally:
     clean()

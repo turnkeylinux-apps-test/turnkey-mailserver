@@ -1,0 +1,56 @@
+#!/bin/bash
+# Show the state of the mail services. Exit code 1 if something is wrong.
+set -uo pipefail
+
+[[ $(id -u) -eq 0 ]] || { echo "turnkey-mail-status must run as root" >&2; exit 1; }
+failed=0
+line() {
+    # line ok|no|-- TEXT
+    [[ $1 == no ]] && failed=1
+    printf '[%s] %s\n' "$1" "$2"
+}
+
+for item in postfix:"sending and receiving" dovecot:mailboxes \
+        rspamd:"spam filter and DKIM" valkey-server:"memory of the spam filter" \
+        unbound:"DNS of the spam filter" postsrsd:"forwarded mail" \
+        apache2:webmail mariadb:accounts fail2ban:"failed logins"; do
+    name=${item%%:*}
+    systemctl is-active -q "$name" && state=ok || state=no
+    line $state "$name: ${item#*:}"
+done
+
+echo
+queue=$(postqueue -j 2>/dev/null | wc -l)
+if [[ $queue -eq 0 ]]; then
+    line ok "no message waiting"
+else
+    line -- "$queue messages waiting: see postqueue -p"
+fi
+relay=$(turnkey-mail-relay --status)
+if [[ $relay == off ]]; then
+    line ok "outgoing mail: directly to the destination"
+else
+    line ok "outgoing mail: through $relay"
+fi
+if [[ $(postconf -h sender_canonical_maps) != *local-senders* ]]; then
+    line no "TurnKey Hub email rewrites the senders: do not use it on a mail
+     server, choose Outgoing mail instead"
+fi
+line -- "antivirus: $(turnkey-mail-antivirus --status)"
+line -- "reverse proxy: $(turnkey-mail-proxy --status | xargs)"
+
+echo
+CERT=/usr/local/share/ca-certificates/cert.crt
+name=$(postconf -h myhostname)
+until=$(date -d "$(openssl x509 -noout -enddate -in $CERT | cut -d= -f2)" +%F)
+if ! openssl x509 -noout -checkend 604800 -in $CERT >/dev/null; then
+    line no "certificate: expires on $until"
+elif [[ $(openssl x509 -noout -checkhost "$name" -in $CERT) != *"does match"* ]] \
+        || ! openssl verify -untrusted $CERT -CApath /etc/ssl/certs -no-CAfile $CERT >/dev/null 2>&1 \
+        || [[ $(openssl x509 -noout -subject -in $CERT | cut -d= -f2-) \
+              == $(openssl x509 -noout -issuer -in $CERT | cut -d= -f2-) ]]; then
+    line -- "certificate: not valid for $name, get one with Let's Encrypt"
+else
+    line ok "certificate: valid for $name until $until"
+fi
+exit $failed

@@ -26,6 +26,7 @@ top of that:
    - Roundcube webmail, with filters, automatic replies and change of password.
    - Automatic configuration of mail programs such as Thunderbird.
    - fail2ban blocks the addresses with too many failed logins.
+   - Confconsole has a menu for the settings of the mail server.
 
 - SSL support out of the box; new certificates are loaded without restart.
 - `Adminer`_ administration frontend for MySQL (listening on port 12322 - uses
@@ -34,6 +35,8 @@ top of that:
 
 Before going on the Internet
 ----------------------------
+
+The commands below are also in Confconsole: Advanced Menu, Mail server.
 
 1. The server needs a fixed public address, port 25 open in both directions, and
    the reverse name (PTR) of the address set by the Internet provider. Forward
@@ -51,6 +54,10 @@ through an external SMTP server::
 
     turnkey-mail-relay smtp.example.net:587 user@example.net
     turnkey-mail-relay --off
+
+Do not use the email delivery of Hub services in Confconsole on this appliance:
+it rewrites the senders to one address, which suits a web application and not a
+mail server.
 
 Accounts
 --------
@@ -72,6 +79,8 @@ Messages can be up to 50 MB, which means attachments of about 35 MB.
 
 Other settings
 --------------
+
+- State of the services, queue and certificate: ``turnkey-mail-status``.
 
 - Antivirus: ``turnkey-mail-antivirus --on`` installs ClamAV. It needs about
   1.5 GB of memory more, and is off by default.

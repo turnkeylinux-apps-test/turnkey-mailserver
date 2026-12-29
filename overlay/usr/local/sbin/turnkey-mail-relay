@@ -18,8 +18,12 @@ Syntax: $NAME HOST[:PORT] USER | --off | --status
 Useful when the provider closes port 25 or does not set the reverse name of the
 address. The server must accept the domains of this one as senders: add it to
 their SPF records as its documentation says.
+The login is tried before saving.
 USAGE
 }
+
+# the email service of the TurnKey Hub has its own settings in Postfix
+hub_in_use() { [[ $(postconf -h smtp_sasl_password_maps) == *turnkey-mail-*.sasl ]]; }
 
 [[ $# -gt 0 ]] || { usage >&2; exit 1; }
 case $1 in
@@ -30,6 +34,11 @@ case $1 in
         exit 0;;
 esac
 [[ $(id -u) -eq 0 ]] || { echo "$NAME must run as root" >&2; exit 1; }
+
+if hub_in_use; then
+    echo "The outgoing mail is set in Hub services of Confconsole: turn it off there first" >&2
+    exit 1
+fi
 
 if [[ $1 == --off ]]; then
     postconf -e "relayhost =" "smtp_tls_security_level = may"
@@ -55,6 +64,23 @@ else
     read -r password
 fi
 [[ -n $password ]] || { echo "no password" >&2; exit 1; }
+
+# try it first: with a wrong password the mail would only pile up
+HOST=$host PORT=$port USER_NAME=$user python3 -c '
+import os, smtplib, ssl, sys
+host, port = os.environ["HOST"], int(os.environ["PORT"])
+context = ssl.create_default_context()
+try:
+    if port == 465:
+        smtp = smtplib.SMTP_SSL(host, port, timeout=20, context=context)
+    else:
+        smtp = smtplib.SMTP(host, port, timeout=20)
+        smtp.starttls(context=context)
+    with smtp:
+        smtp.login(os.environ["USER_NAME"], sys.stdin.readline().rstrip("\n"))
+except (OSError, smtplib.SMTPException) as e:
+    sys.exit(f"Not saved, {host}:{port} answers: {e}")
+' <<<"$password"
 
 (umask 077; printf '[%s]:%s %s:%s\n' "$host" "$port" "$user" "$password" >"$SASL")
 postmap "hash:$SASL"
