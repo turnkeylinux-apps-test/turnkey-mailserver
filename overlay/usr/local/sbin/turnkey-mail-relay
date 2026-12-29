@@ -1,0 +1,72 @@
+#!/bin/bash
+# Send the outgoing mail through an external SMTP server.
+set -euo pipefail
+
+NAME=turnkey-mail-relay
+SASL=/etc/postfix/sasl_passwd
+
+usage() {
+    cat <<USAGE
+Syntax: $NAME HOST[:PORT] USER | --off | --status
+
+    HOST        external SMTP server; PORT is 587 when not given
+    USER        account on that server; the password is asked, or read from
+                standard input
+    --off       deliver directly to the destination (default)
+    --status    show the current setting
+
+Useful when the provider closes port 25 or does not set the reverse name of the
+address. The server must accept the domains of this one as senders: add it to
+their SPF records as its documentation says.
+USAGE
+}
+
+[[ $# -gt 0 ]] || { usage >&2; exit 1; }
+case $1 in
+    -h|--help) usage; exit 0;;
+    --status)
+        relay=$(postconf -h relayhost)
+        echo "${relay:-off}"
+        exit 0;;
+esac
+[[ $(id -u) -eq 0 ]] || { echo "$NAME must run as root" >&2; exit 1; }
+
+if [[ $1 == --off ]]; then
+    postconf -e "relayhost =" "smtp_tls_security_level = may"
+    postconf -X smtp_sasl_auth_enable smtp_sasl_password_maps \
+        smtp_sasl_tls_security_options smtp_tls_wrappermode 2>/dev/null || true
+    rm -f "$SASL" "$SASL.db"
+    systemctl reload postfix
+    exit 0
+fi
+
+[[ $# -eq 2 ]] || { usage >&2; exit 1; }
+host=${1%:*}
+port=587
+[[ $1 == *:* ]] && port=${1##*:}
+user=$2
+[[ $host =~ ^[A-Za-z0-9.-]+$ && $port =~ ^[0-9]+$ ]] \
+    || { echo "invalid server: $1" >&2; exit 1; }
+[[ $user =~ [[:space:]:] ]] && { echo "invalid user: $user" >&2; exit 1; }
+
+if [[ -t 0 ]]; then
+    read -rsp "Password of $user on $host: " password; echo
+else
+    read -r password
+fi
+[[ -n $password ]] || { echo "no password" >&2; exit 1; }
+
+(umask 077; printf '[%s]:%s %s:%s\n' "$host" "$port" "$user" "$password" >"$SASL")
+postmap "hash:$SASL"
+wrapper=no
+[[ $port == 465 ]] && wrapper=yes
+# the certificate of the server is verified: the password goes there
+postconf -e \
+    "relayhost = [$host]:$port" \
+    "smtp_sasl_auth_enable = yes" \
+    "smtp_sasl_password_maps = hash:$SASL" \
+    "smtp_sasl_tls_security_options = noanonymous" \
+    "smtp_tls_wrappermode = $wrapper" \
+    "smtp_tls_security_level = secure"
+systemctl reload postfix
+echo "Outgoing mail goes through [$host]:$port"

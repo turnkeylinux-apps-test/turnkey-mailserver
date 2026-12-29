@@ -1,0 +1,7 @@
+# senders of this server keep their address, the others go to postsrsd; what
+# postsrsd has written (SRS0=, SRS1=) is not touched again
+hosts = unix:/run/mysqld/mysqld.sock
+user = mailread
+password = @PASS@
+dbname = postfixadmin
+query = SELECT CONCAT('%s') FROM domain WHERE domain='%d' AND active=1 AND '%s' NOT LIKE 'srs_=%%'

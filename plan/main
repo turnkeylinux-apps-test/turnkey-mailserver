@@ -1,0 +1,32 @@
+#include <turnkey/base>
+#include <turnkey/lamp>
+
+/* mail transport; postfix itself is in the base plan */
+postfix-mysql
+libsasl2-modules            /* log in to an external SMTP server */
+postsrsd                    /* rewrites the sender of forwarded mail */
+
+/* mailboxes */
+dovecot-imapd
+dovecot-lmtpd
+dovecot-managesieved
+dovecot-mysql
+dovecot-sieve
+
+/* spam filter and DKIM */
+rspamd
+valkey-server
+unbound
+dns-root-data
+
+/* accounts and webmail */
+postfixadmin
+roundcube-core
+roundcube-mysql
+roundcube-plugins
+php-intl
+php-gd
+php-zip
+
+webmin-dovecot
+dnsutils

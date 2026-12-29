@@ -1,0 +1,74 @@
+#!/bin/bash
+# Check the messages with ClamAV, installed from Debian when enabled.
+set -euo pipefail
+
+NAME=turnkey-mail-antivirus
+CONF=/etc/rspamd/local.d/antivirus.conf
+SERVICES=(clamav-freshclam.service clamav-daemon.socket clamav-daemon.service)
+
+usage() {
+    cat <<USAGE
+Syntax: $NAME --on | --off | --status
+
+    --on        install ClamAV and refuse the messages with viruses. It needs
+                about 1.5 GB of memory more
+    --off       stop ClamAV (default). The packages stay installed
+    --status    show the current setting
+USAGE
+}
+
+case ${1:-} in
+    -h|--help) usage; exit 0;;
+    --status) [[ -e $CONF ]] && echo on || echo off; exit 0;;
+    --on|--off) ;;
+    *) usage >&2; exit 1;;
+esac
+[[ $(id -u) -eq 0 ]] || { echo "$NAME must run as root" >&2; exit 1; }
+
+if [[ $1 == --off ]]; then
+    rm -f $CONF
+    systemctl restart rspamd
+    systemctl disable --now "${SERVICES[@]}" 2>/dev/null || true
+    exit 0
+fi
+
+memory=$(awk '/^MemTotal/ {print int($2 / 1024)}' /proc/meminfo)
+[[ $memory -ge 2800 ]] || {
+    echo "this machine has $memory MB of memory, at least 3 GB are needed" >&2
+    exit 1; }
+
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y clamav-daemon clamav-freshclam
+systemctl enable --now clamav-freshclam.service
+echo "Waiting for the virus signatures..."
+for _ in {1..120}; do
+    compgen -G "/var/lib/clamav/main.c?d" >/dev/null \
+        && compgen -G "/var/lib/clamav/daily.c?d" >/dev/null && break
+    sleep 5
+done
+compgen -G "/var/lib/clamav/main.c?d" >/dev/null \
+    || { echo "signatures not downloaded, see: journalctl -u clamav-freshclam" >&2; exit 1; }
+
+usermod -aG clamav _rspamd
+systemctl enable clamav-daemon.socket clamav-daemon.service
+systemctl restart clamav-daemon.socket clamav-daemon.service
+for _ in {1..60}; do
+    [[ $(clamdscan --version 2>/dev/null) == ClamAV* \
+        && $(clamdscan --ping 1 2>/dev/null) == *PONG* ]] && break
+    sleep 2
+done
+clamdscan --ping 1 | grep -q PONG || { echo "ClamAV does not answer" >&2; exit 1; }
+
+cat >$CONF <<CONF_END
+# Written by $NAME
+clamav {
+    type = "clamav";
+    servers = "/run/clamav/clamd.ctl";
+    symbol = "CLAM_VIRUS";
+    action = "reject";
+    message = '\${SCANNER}: virus found: "\${VIRUS}"';
+    max_size = 26214400;
+}
+CONF_END
+systemctl restart rspamd
+echo "Antivirus on"

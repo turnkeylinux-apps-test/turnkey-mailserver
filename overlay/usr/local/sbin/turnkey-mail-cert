@@ -1,0 +1,23 @@
+#!/bin/bash
+# Load a new certificate in Postfix and Dovecot. Started by
+# turnkey-mail-cert.path when /etc/ssl/private/cert.pem changes.
+set -euo pipefail
+
+CERT=/usr/local/share/ca-certificates/cert.crt
+KEY=/etc/ssl/private/cert.key
+
+# certificate and key are written one after the other
+for _ in {1..10}; do
+    if [[ "$(openssl x509 -noout -pubkey -in "$CERT" 2>/dev/null)" \
+            == "$(openssl pkey -pubout -in "$KEY" 2>/dev/null)" ]]; then
+        for service in postfix dovecot; do
+            if systemctl is-active -q $service; then
+                systemctl reload $service
+            fi
+        done
+        exit 0
+    fi
+    sleep 1
+done
+echo "certificate and key do not match: nothing loaded" >&2
+exit 1

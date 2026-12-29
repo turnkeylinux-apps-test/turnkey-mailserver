@@ -1,0 +1,25 @@
+turnkey-mailserver-19.1.1 (1) turnkey; urgency=low
+
+  * First release, on TurnKey Core 19.1.1.
+
+  * Postfix, Dovecot, Rspamd, PostSRSd, Valkey, Unbound, PostfixAdmin and
+    Roundcube, all from Debian 13.
+
+  * Mail domain, name of the server and password of postmaster set at first
+    boot, with new secrets and DKIM key.
+
+  * turnkey-mail-dns: shows and checks the DNS records of the domains.
+
+  * turnkey-mail-relay: outgoing mail through an external SMTP server.
+
+  * turnkey-mail-antivirus: ClamAV, optional.
+
+  * turnkey-mail-proxy: webmail behind a reverse proxy.
+
+  * fail2ban for mail, webmail, PostfixAdmin and Rspamd. The Dovecot filter of
+    Debian does not recognize the messages of Dovecot 2.4: replaced.
+
+  * Note: Please refer to turnkey-core's changelog for changes common to all
+    appliances. Here we only describe changes specific to this appliance.
+
+ -- Daniele Lolli (UncleDan) <github@uncledan.it>  Tue, 29 Dec 2026 13:00:00 +0100

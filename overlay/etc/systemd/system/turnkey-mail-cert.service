@@ -1,0 +1,6 @@
+[Unit]
+Description=Load the TurnKey certificate in the mail services
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/turnkey-mail-cert

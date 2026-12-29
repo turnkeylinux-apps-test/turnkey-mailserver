@@ -1,0 +1,10 @@
+#!/bin/sh
+# Give a message to Rspamd: learn learn_spam|learn_ham <message
+case $1 in
+    learn_spam|learn_ham) ;;
+    *) exit 1;;
+esac
+# "already learned" and the like must not stop the move of the message
+output=$(/usr/bin/rspamc -h /run/rspamd/controller.sock "$1" 2>&1) \
+    || logger -t mail-learn "$1: $output"
+exit 0

@@ -1,0 +1,6 @@
+# mailboxes
+hosts = unix:/run/mysqld/mysqld.sock
+user = mailread
+password = @PASS@
+dbname = postfixadmin
+query = SELECT maildir FROM mailbox WHERE username='%s' AND active=1

@@ -1,0 +1,212 @@
+#!/usr/bin/python3
+"""Show the DNS records needed by a mail domain, and check them
+
+Syntax: turnkey-mail-dns [--check] [DOMAIN...]
+
+    DOMAIN      default: all the domains in PostfixAdmin
+    --check     compare with the public DNS, and look at the other conditions
+                needed to send mail to the Internet
+
+The DKIM key of a domain is made the first time that its records are shown:
+run this command after adding a domain in PostfixAdmin.
+"""
+
+import base64
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+
+KEYS = "/var/lib/rspamd/dkim"
+SELECTOR = "mail"
+# Unbound of this machine asks the public name servers, not those of the LAN
+RESOLVER = ["@127.0.0.1", "-p", "5335"]
+# any large provider does: only the connection is tried
+OUTSIDE = "gmail-smtp-in.l.google.com"
+
+
+def output(*command):
+    return subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                          check=True).stdout.strip()
+
+
+def dig(kind, name):
+    """Answers of the public DNS, None when there is no answer at all"""
+    result = subprocess.run(
+        ["dig", *RESOLVER, "+time=5", "+tries=2", "+noall", "+answer",
+         "+comments", name, kind], text=True, stdout=subprocess.PIPE)
+    if not re.search(r"status: (NOERROR|NXDOMAIN)", result.stdout):
+        return None
+    answers = []
+    for line in result.stdout.splitlines():
+        fields = line.split(None, 4)
+        if len(fields) == 5 and not line.startswith(";") \
+                and fields[3] == kind:
+            value = fields[4]
+            if kind == "TXT":
+                value = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', value))
+                value = value.replace("\\;", ";")
+            answers.append(value)
+    return answers
+
+
+def dkim(domain):
+    """Public key of a domain, made if missing"""
+    path = f"{KEYS}/{domain}.{SELECTOR}.key"
+    if not os.path.exists(path):
+        old = os.umask(0o077)
+        try:
+            output("openssl", "genpkey", "-quiet", "-algorithm", "RSA",
+                   "-pkeyopt", "rsa_keygen_bits:2048", "-out", path)
+        finally:
+            os.umask(old)
+        shutil.chown(path, "root", "_rspamd")
+        os.chmod(path, 0o640)
+    der = subprocess.run(
+        ["openssl", "pkey", "-in", path, "-pubout", "-outform", "DER"],
+        stdout=subprocess.PIPE, check=True).stdout
+    return base64.b64encode(der).decode()
+
+
+def records(domain, hostname):
+    return [
+        ("MX", domain, f"10 {hostname}.", "mail for the domain comes here"),
+        ("TXT", domain, "v=spf1 mx ~all",
+         "who may send mail of the domain; keep one SPF record only"),
+        ("TXT", f"{SELECTOR}._domainkey.{domain}",
+         f"v=DKIM1; k=rsa; p={dkim(domain)}", "key of the signatures"),
+        ("TXT", f"_dmarc.{domain}",
+         f"v=DMARC1; p=none; rua=mailto:postmaster@{domain}",
+         "when all works, change none to quarantine"),
+        ("CNAME", f"autoconfig.{domain}", f"{hostname}.",
+         "optional: automatic setup of mail programs"),
+    ]
+
+
+def quoted(value):
+    """A string of a TXT record is at most 255 characters"""
+    return " ".join(f'"{value[i:i + 250]}"' for i in range(0, len(value), 250))
+
+
+def good(kind, wanted, found):
+    if kind == "MX":
+        return any(v.split()[1].lower() == wanted.split()[1] for v in found)
+    if wanted.startswith("v=spf1"):
+        spf = [v for v in found if v.lower().startswith("v=spf1")]
+        return len(spf) == 1
+    if wanted.startswith("v=DMARC1"):
+        return any(v.startswith("v=DMARC1") for v in found)
+    if wanted.startswith("v=DKIM1"):
+        key = wanted.split("p=")[1]
+        return any(key in v.replace(" ", "") for v in found)
+    return any(v.lower() == wanted.lower() for v in found)
+
+
+class Report:
+    failed = 0
+
+    def __call__(self, ok, text, optional=False):
+        if ok is None:
+            mark = " ?? "
+        elif ok:
+            mark = " OK "
+        else:
+            mark = " -- " if optional else "FAIL"
+        if not ok and not optional:
+            self.failed += 1
+        print(f"[{mark}] {text}")
+
+
+def show(domain, hostname):
+    print(f"\n== {domain}\n")
+    for kind, name, value, note in records(domain, hostname):
+        value = quoted(value) if kind == "TXT" else value
+        print(f"; {note}\n{name}. {kind} {value}\n")
+
+
+def check(domain, hostname, report):
+    print(f"\n== {domain}\n")
+    for kind, name, value, _ in records(domain, hostname):
+        found = dig(kind, name)
+        optional = kind == "CNAME"
+        if found is None:
+            report(None, f"{kind} {name}: no answer from the DNS", optional)
+        elif good(kind, value, found):
+            report(True, f"{kind} {name}")
+        else:
+            report(False, f"{kind} {name}: "
+                   + ("not the one shown without --check" if found
+                      else "missing"), optional)
+
+
+def check_server(hostname, report):
+    print(f"\n== server {hostname}\n")
+    addresses = dig("A", hostname)
+    if addresses is None:
+        report(None, f"A {hostname}: no answer from the DNS")
+    else:
+        report(bool(addresses), f"A {hostname}: "
+               + (", ".join(addresses) or "missing"))
+    for address in addresses or []:
+        reverse = ".".join(reversed(address.split("."))) + ".in-addr.arpa"
+        names = [n.rstrip(".").lower() for n in dig("PTR", reverse) or []]
+        report(hostname in names, f"PTR {address}: "
+               + (", ".join(names) or "missing")
+               + ("" if hostname in names else
+                  f", should be {hostname}: ask the Internet provider"))
+    if output("postconf", "-h", "relayhost"):
+        print("[ -- ] outgoing mail goes through an external server: see"
+              " turnkey-mail-relay --status")
+    else:
+        try:
+            with socket.create_connection((OUTSIDE, 25), 10) as connection:
+                ok = connection.recv(3) == b"220"
+        except OSError:
+            ok = False
+        report(ok, "outgoing port 25" + ("" if ok else
+               ": closed by the provider, see turnkey-mail-relay"))
+    print("\nIncoming port 25 can only be tried from outside: send a message"
+          " from\nanother provider.")
+
+
+def main():
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        print(__doc__)
+        return
+    checking = "--check" in args
+    domains = [a.lower() for a in args if a != "--check"]
+    for domain in domains:
+        if not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", domain):
+            sys.exit(f"Error: invalid domain or option: {domain}\n{__doc__}")
+    if os.geteuid() != 0:
+        sys.exit("Error: must run as root")
+    known = output(
+        "mariadb", "-N", "-B", "postfixadmin", "-e",
+        "SELECT domain FROM domain WHERE domain<>'ALL' AND active=1"
+        " ORDER BY domain").split()
+    for domain in domains:
+        if domain not in known:
+            sys.exit(f"Error: {domain} is not in PostfixAdmin")
+    hostname = output("postconf", "-h", "myhostname")
+
+    if not checking:
+        print(f"; the server\n{hostname}. A <public address of this server>\n")
+        print("; SPF of the server name\n"
+              f'{hostname}. TXT "v=spf1 a -all"')
+        for domain in domains or known:
+            show(domain, hostname)
+        print(f"The reverse name (PTR) of the public address must be"
+              f" {hostname}:\nonly the Internet provider can set it.")
+        return
+    report = Report()
+    check_server(hostname, report)
+    for domain in domains or known:
+        check(domain, hostname, report)
+    sys.exit(1 if report.failed else 0)
+
+
+if __name__ == "__main__":
+    main()

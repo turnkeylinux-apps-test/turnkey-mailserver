@@ -1,0 +1,210 @@
+#!/bin/bash -ex
+
+HOST=mail.example.com
+DOMAIN=example.com
+
+# --- accounts of the system
+groupadd --gid 150 vmail
+useradd --uid 150 --gid 150 --home-dir /var/vmail --no-create-home \
+    --shell /usr/sbin/nologin --comment 'Virtual mailboxes' vmail
+install -d -o vmail -g vmail -m 750 /var/vmail
+
+# who may use the control socket of Rspamd without password
+groupadd --system maillearn
+usermod -aG maillearn _rspamd
+usermod -aG maillearn vmail
+# the socket of Valkey
+usermod -aG valkey _rspamd
+
+# --- databases, with passwords replaced at first boot
+service mysql start
+set +x
+RC_PASS=$(mcookie)
+PA_PASS=$(mcookie)
+mysql --batch <<EOF
+CREATE DATABASE postfixadmin CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+CREATE DATABASE roundcube CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER postfixadmin@localhost IDENTIFIED BY '$PA_PASS';
+CREATE USER roundcube@localhost IDENTIFIED BY '$RC_PASS';
+CREATE USER mailread@localhost IDENTIFIED BY '$(mcookie)';
+CREATE USER mailpasswd@localhost IDENTIFIED BY '$(mcookie)';
+GRANT ALL PRIVILEGES ON postfixadmin.* TO postfixadmin@localhost;
+GRANT ALL PRIVILEGES ON roundcube.* TO roundcube@localhost;
+EOF
+sed -i "s|^\$dbpass=.*|\$dbpass='$PA_PASS';|" /etc/postfixadmin/dbconfig.inc.php
+sed -i "s|^\$dbpass=.*|\$dbpass='$RC_PASS';|" /etc/roundcube/debian-db.php
+set -x
+mysql roundcube </usr/share/dbconfig-common/data/roundcube/install/mysql
+runuser -u www-data -- php /usr/share/postfixadmin/public/upgrade.php >/dev/null
+mysql --batch <<EOF
+GRANT SELECT ON postfixadmin.domain TO mailread@localhost;
+GRANT SELECT ON postfixadmin.mailbox TO mailread@localhost;
+GRANT SELECT ON postfixadmin.alias TO mailread@localhost;
+GRANT SELECT ON postfixadmin.alias_domain TO mailread@localhost;
+GRANT SELECT (username), UPDATE (password, modified)
+    ON postfixadmin.mailbox TO mailpasswd@localhost;
+FLUSH PRIVILEGES;
+EOF
+service mysql stop
+
+# --- Postfix
+chown root:postfix /etc/postfix/sql /etc/postfix/sql/*.cf
+chmod 750 /etc/postfix/sql
+chmod 640 /etc/postfix/sql/*.cf
+
+sql() { local out=; for map in "$@"; do out+="proxy:mysql:/etc/postfix/sql/$map.cf, "; done; echo "${out%, }"; }
+
+echo $HOST >/etc/mailname
+postconf -e \
+    "inet_interfaces = all" \
+    "myhostname = $HOST" \
+    "myorigin = \$myhostname" \
+    "mydestination = \$myhostname, localhost.localdomain, localhost" \
+    "message_size_limit = 52428800" \
+    "disable_vrfy_command = yes" \
+    "strict_rfc821_envelopes = yes" \
+    "virtual_mailbox_domains = $(sql domains)" \
+    "virtual_mailbox_maps = $(sql mailboxes)" \
+    "virtual_alias_maps = $(sql aliases alias-domains alias-domains-catchall)" \
+    "virtual_transport = lmtp:unix:private/dovecot-lmtp" \
+    "smtpd_helo_required = yes" \
+    "smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination" \
+    "smtpd_sender_restrictions = permit_mynetworks, reject_non_fqdn_sender, reject_unknown_sender_domain" \
+    "smtpd_recipient_restrictions = reject_non_fqdn_recipient, reject_unlisted_recipient, check_policy_service unix:private/quota-status" \
+    "smtpd_data_restrictions = reject_unauth_pipelining" \
+    "smtpd_sender_login_maps = $(sql senders senders-alias-domains)" \
+    "smtpd_sasl_type = dovecot" \
+    "smtpd_sasl_path = private/auth" \
+    "smtpd_sasl_auth_enable = no" \
+    "smtpd_tls_security_level = may" \
+    "smtpd_tls_chain_files = /etc/ssl/private/cert.key, /usr/local/share/ca-certificates/cert.crt" \
+    "smtpd_tls_loglevel = 1" \
+    "smtpd_tls_received_header = yes" \
+    "smtp_tls_security_level = may" \
+    "smtp_tls_CApath = /etc/ssl/certs" \
+    "smtp_tls_loglevel = 1" \
+    "smtpd_milters = inet:127.0.0.1:11332" \
+    "non_smtpd_milters = \$smtpd_milters" \
+    "milter_default_action = accept" \
+    "sender_canonical_maps = $(sql local-senders), tcp:127.0.0.1:10001" \
+    "sender_canonical_classes = envelope_sender" \
+    "recipient_canonical_maps = tcp:127.0.0.1:10002" \
+    "recipient_canonical_classes = envelope_recipient"
+postconf -X smtpd_tls_cert_file smtpd_tls_key_file
+
+# ports for the users: login and encryption required
+for name in submission submissions; do
+    postconf -M "$name/inet=$name inet n - y - - smtpd"
+    postconf -P \
+        "$name/inet/syslog_name=postfix/$name" \
+        "$name/inet/smtpd_tls_security_level=encrypt" \
+        "$name/inet/smtpd_sasl_auth_enable=yes" \
+        "$name/inet/smtpd_sender_restrictions=reject_non_fqdn_sender,reject_authenticated_sender_login_mismatch" \
+        "$name/inet/smtpd_relay_restrictions=permit_sasl_authenticated,reject" \
+        "$name/inet/smtpd_recipient_restrictions=reject_non_fqdn_recipient,reject_unlisted_recipient"
+done
+postconf -P "submissions/inet/smtpd_tls_wrappermode=yes"
+postfix check
+
+# --- senders of forwarded mail
+CONF=/etc/default/postsrsd
+sed -i '/^#*SRS_DOMAIN=/d; /^#*SRS_EXCLUDE_DOMAINS=/d' $CONF
+cat >>$CONF <<EOF
+SRS_DOMAIN=$DOMAIN
+SRS_EXCLUDE_DOMAINS=$HOST
+EOF
+
+# --- Dovecot: no accounts of the system
+sed -i 's|^!include auth-system.conf.ext|#&|' /etc/dovecot/conf.d/10-auth.conf
+! grep -q '^!include auth-system' /etc/dovecot/conf.d/10-auth.conf
+chown root:root /etc/dovecot/turnkey-sql.conf.ext
+chmod 600 /etc/dovecot/turnkey-sql.conf.ext
+chmod 755 /usr/local/lib/turnkey-mailserver/sieve/learn
+install -d /etc/dovecot/local.d
+doveconf -n >/dev/null
+for script in /etc/dovecot/sieve/learn-*.sieve; do
+    sievec -x '+vnd.dovecot.pipe +imapsieve +environment' "$script"
+done
+sievec /etc/dovecot/sieve/junk.sieve
+
+# --- Rspamd, Valkey, Unbound
+CONF=/etc/valkey/valkey.conf
+sed -i 's|^port 6379|port 0|' $CONF
+cat >>$CONF <<EOF
+
+# TurnKey Mail Server: only for Rspamd, through its socket
+unixsocket /run/valkey/valkey.sock
+unixsocketperm 770
+maxmemory 256mb
+maxmemory-policy volatile-ttl
+EOF
+grep -q '^port 0' $CONF
+chown root:_rspamd /etc/rspamd/override.d/worker-controller.inc
+chmod 640 /etc/rspamd/override.d/worker-controller.inc
+install -d -o root -g _rspamd -m 750 /var/lib/rspamd/dkim
+systemctl disable unbound-resolvconf.service
+systemctl mask unbound-resolvconf.service
+
+# --- webmail
+CONF=/etc/roundcube/config.inc.php
+python3 - $CONF <<'EOF'
+import re, sys
+
+path = sys.argv[1]
+with open(path) as fob:
+    text = fob.read()
+
+
+def put(key, value):
+    global text
+    line = f"$config['{key}'] = {value};"
+    text, count = re.subn(rf"(?ms)^\$config\['{key}'\] = .*?;$",
+                          lambda _: line, text)
+    if not count:
+        text = text.rstrip().removesuffix("?>").rstrip() + f"\n\n{line}\n"
+
+
+put("imap_host", "'localhost:143'")
+put("smtp_host", "'tls://localhost:587'")
+put("smtp_conn_options", "['ssl' => ['verify_peer' => false, "
+    "'verify_peer_name' => false]]")
+put("plugins", "['archive', 'managesieve', 'markasjunk', 'newmail_notifier', "
+    "'password', 'zipdownload']")
+put("username_domain", "'example.com'")
+put("login_lc", "2")
+put("log_driver", "'syslog'")
+put("log_logins", "true")
+put("max_message_size", "'50M'")
+put("junk_mbox", "'Junk'")
+put("create_default_folders", "false")
+with open(path, "w") as fob:
+    fob.write(text)
+EOF
+php -l $CONF
+for file in $CONF /etc/roundcube/plugins/password/config.inc.php \
+        /etc/roundcube/debian-db.php /etc/postfixadmin/config.local.php; do
+    chown root:www-data $file
+    chmod 640 $file
+done
+
+# --- web server
+a2enmod proxy proxy_http rewrite
+a2dissite 000-default
+a2disconf postfixadmin
+a2ensite turnkey-mailserver
+rm -f /var/www/html/index.html
+apache2ctl configtest
+
+# --- backup
+cat >>/etc/tklbam/overrides <<EOF
+
+# mailboxes and DKIM keys
+/var/vmail
+/var/lib/rspamd/dkim
+EOF
+
+chmod 755 /usr/local/sbin/turnkey-mail-*
+systemctl enable turnkey-mail-cert.path
+for service in postfix dovecot rspamd valkey-server unbound postsrsd; do
+    systemctl enable $service.service
+done

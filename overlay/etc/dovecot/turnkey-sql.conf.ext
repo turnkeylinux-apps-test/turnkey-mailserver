@@ -1,0 +1,19 @@
+# Accounts in the database of PostfixAdmin
+sql_driver = mysql
+mysql /run/mysqld/mysqld.sock {
+  user = mailread
+  password = @PASS@
+  dbname = postfixadmin
+}
+
+passdb sql {
+  default_password_scheme = CRYPT
+  query = SELECT username AS user, password FROM mailbox \
+    WHERE username = '%{user}' AND active = 1
+}
+
+userdb sql {
+  query = SELECT username AS user, CONCAT(quota, 'B') AS quota_storage_size \
+    FROM mailbox WHERE username = '%{user}' AND active = 1
+  iterate_query = SELECT username AS user FROM mailbox WHERE active = 1
+}
